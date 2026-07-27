@@ -1,33 +1,54 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::policies::{Policy, SelectionContext};
+use crate::policies::load_scoring::EngineLoadScorer;
+use crate::policies::{Policy, PolicyCandidate, SelectionContext};
 use crate::workers::Worker;
+use rand::distributions::{Distribution, WeightedIndex};
+use rand::Rng;
 use std::sync::Arc;
 
-/// Deterministic load-based policy.
+/// Engine-reported pressure-aware policy.
 ///
-/// Chooses the candidate with the lowest current `Worker::active_load`.
-/// Ties follow the candidate slice order, which is registry-dependent.
+/// Routes proportionally to each worker's remaining headroom. Pressure is the
+/// maximum of request saturation, uncached-token queue delay, and the hottest
+/// DP rank's KV usage, so one hard bottleneck cannot be hidden by averaging.
 #[derive(Debug, Default)]
 pub struct LoadBasedPolicy;
 
 impl LoadBasedPolicy {
+    /// Constructs a stateless load-based policy.
     pub fn new() -> Self {
         Self
     }
 
-    pub fn pick_min_load(workers: &[Arc<Worker>]) -> Option<Arc<Worker>> {
-        workers
+    fn select_with_rng<R: Rng + ?Sized>(
+        candidates: &[PolicyCandidate],
+        rng: &mut R,
+    ) -> Option<Arc<Worker>> {
+        let weights = candidates
             .iter()
-            .min_by_key(|w| w.active_load())
-            .map(Arc::clone)
+            .map(|candidate| {
+                candidate
+                    .load
+                    .as_ref()
+                    .map(EngineLoadScorer::routing_weight)
+                    .unwrap_or(0.0)
+            })
+            .collect::<Vec<_>>();
+        let distribution = WeightedIndex::new(weights).ok()?;
+        Some(Arc::clone(&candidates[distribution.sample(rng)].worker))
     }
 }
 
 impl Policy for LoadBasedPolicy {
-    fn select(&self, workers: &[Arc<Worker>], _ctx: &SelectionContext<'_>) -> Option<Arc<Worker>> {
-        Self::pick_min_load(workers)
+    /// Selects a worker using engine-reported pressure weights.
+    fn select(
+        &self,
+        candidates: &[PolicyCandidate],
+        _ctx: &SelectionContext<'_>,
+    ) -> Option<Arc<Worker>> {
+        Self::select_with_rng(candidates, &mut rand::thread_rng())
     }
 }
 
@@ -35,6 +56,8 @@ impl Policy for LoadBasedPolicy {
 mod tests {
     use super::*;
     use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
+    use crate::load_monitor::AggregateLoad;
+    use rand::{rngs::StdRng, SeedableRng};
 
     fn worker(id: &str) -> Arc<Worker> {
         Arc::new(Worker::new(WorkerSpec {
@@ -46,25 +69,38 @@ mod tests {
         }))
     }
 
+    fn candidate(id: &str, pressure: f64) -> PolicyCandidate {
+        PolicyCandidate {
+            worker: worker(id),
+            load: Some(AggregateLoad {
+                max_running_requests: 100,
+                available_slots: 100,
+                max_rank_token_usage: pressure,
+                ..AggregateLoad::default()
+            }),
+        }
+    }
+
     #[test]
     fn empty_returns_none() {
         let policy = LoadBasedPolicy::new();
         let model = ModelId("tiny".into());
         let ctx = SelectionContext::new(&model, None);
-        assert!(policy.select(&[], &ctx).is_none());
+        assert!(policy
+            .select(&crate::policies::test_policy_candidates(&[]), &ctx)
+            .is_none());
     }
 
     #[test]
-    fn picks_lowest_active_load() {
-        let policy = LoadBasedPolicy::new();
-        let model = ModelId("tiny".into());
-        let ctx = SelectionContext::new(&model, None);
-        let w0 = worker("w0");
-        let w1 = worker("w1");
-        let _g0 = w0.load_guard();
-        assert_eq!(
-            policy.select(&[w0, Arc::clone(&w1)], &ctx).unwrap().id,
-            w1.id
-        );
+    fn lower_pressure_receives_more_routes() {
+        let candidates = vec![candidate("cool", 0.1), candidate("hot", 0.9)];
+        let mut rng = StdRng::seed_from_u64(7);
+        let cool = (0..2_000)
+            .filter(|_| {
+                LoadBasedPolicy::select_with_rng(&candidates, &mut rng)
+                    .is_some_and(|worker| worker.id.0 == "cool")
+            })
+            .count();
+        assert!(cool > 1_700, "cool worker selected only {cool} times");
     }
 }

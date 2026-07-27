@@ -88,6 +88,11 @@ pub enum ApiError {
     #[error("policy selected no worker for model {model}")]
     PolicySelectionFailed { model: String },
 
+    /// Every load-based candidate exhausted its pressure-derived admission
+    /// quota. The client may retry after Engine pressure falls.
+    #[error("all workers are overloaded for model {model}")]
+    AdmissionOverloaded { model: String },
+
     /// The worker's circuit breaker was open at the moment of dispatch.
     /// Surfaced post-policy-selection (race with `healthy_workers_for`);
     /// the next selection will skip this worker.
@@ -136,6 +141,9 @@ impl ApiError {
             }
             ApiError::PolicySelectionFailed { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, "policy_selection_failed")
+            }
+            ApiError::AdmissionOverloaded { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "admission_overloaded")
             }
             ApiError::BreakerOpen { .. } => (StatusCode::SERVICE_UNAVAILABLE, "breaker_open"),
             ApiError::WorkerMisconfigured { .. } => {
@@ -232,6 +240,14 @@ impl IntoResponse for ApiError {
             ApiError::PolicySelectionFailed { model } => {
                 tracing::warn!(model = %model, reason = "policy_selection_failed", "service unavailable");
                 "service unavailable".to_string()
+            }
+            ApiError::AdmissionOverloaded { model } => {
+                tracing::warn!(
+                    model = %model,
+                    reason = "admission_overloaded",
+                    "all load-based candidates exhausted admission quota",
+                );
+                "all workers are overloaded".to_string()
             }
             ApiError::BreakerOpen { worker } => {
                 tracing::warn!(upstream = %worker, reason = "breaker_open", "service unavailable");

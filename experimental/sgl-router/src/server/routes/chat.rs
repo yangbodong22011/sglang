@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::config::PolicyKind;
 use crate::discovery::{ModelId, WorkerMode};
-use crate::policies::registry::{PdPoolResolver, PdResolveError};
-use crate::policies::{request_tokens_for, RequestTokens, SelectionContext};
+use crate::policies::load_scoring::EngineLoadScorer;
+use crate::policies::registry::{select_decode_with_affinity, PdPoolResolver, PdResolveError};
+use crate::policies::{
+    policy_candidates, request_tokens_for, Policy, PolicyCandidate, RequestTokens, SelectionContext,
+};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -29,14 +33,9 @@ use std::sync::Arc;
 /// stays grouped.
 const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url");
 
-/// Coarse char-count → token-count divisor used to estimate prefill load
-/// from the request body when no real tokenizer count is available. Four
-/// bytes per token is the standard SGLang upstream estimate; it
-/// overcounts ASCII and undercounts CJK but stays within an order of
-/// magnitude of the real token count, which is plenty for load
-/// scoring. The active-load counters' role is relative ordering across
-/// workers — not absolute accuracy — so the estimate is fit for
-/// purpose.
+/// Coarse char-count → token-count divisor used for Router-local request
+/// lifecycle metrics when a tokenizer count is unavailable. It is not used by
+/// policy scoring; scheduling load comes exclusively from engine snapshots.
 const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 
 /// Per-route body-size cap on `/v1/chat/completions`. 5 MiB accommodates a
@@ -89,6 +88,81 @@ impl Drop for RecordDurationOnDrop {
     }
 }
 
+/// Selects a worker and reserves one pressure-derived request slot.
+///
+/// Only `load_based` changes admission behavior. Other policies preserve the
+/// existing unconditional lifecycle guard.
+fn select_with_admission(
+    ctx: &AppContext,
+    policy: &dyn Policy,
+    candidates: &[PolicyCandidate],
+    selection_ctx: &SelectionContext<'_>,
+    model: &str,
+) -> Result<(Arc<Worker>, LoadGuard), ApiError> {
+    if ctx.config.model.policy != PolicyKind::LoadBased {
+        let worker = policy.select(candidates, selection_ctx).ok_or_else(|| {
+            ApiError::PolicySelectionFailed {
+                model: model.to_string(),
+            }
+        })?;
+        let guard = worker.load_guard();
+        return Ok((worker, guard));
+    }
+
+    let mut remaining = candidates.to_vec();
+    while let Some(worker) = policy.select(&remaining, selection_ctx) {
+        let quota = remaining
+            .iter()
+            .find(|candidate| candidate.worker.id == worker.id)
+            .and_then(|candidate| candidate.load.as_ref())
+            .map(EngineLoadScorer::admission_quota)
+            .unwrap_or(usize::MAX);
+        if let Some(guard) = worker.try_load_guard(quota) {
+            return Ok((worker, guard));
+        }
+        remaining.retain(|candidate| candidate.worker.id != worker.id);
+    }
+    Err(ApiError::AdmissionOverloaded {
+        model: model.to_string(),
+    })
+}
+
+/// Preserves PD host affinity while applying the same load-based admission
+/// rule to Decode workers.
+fn select_decode_with_admission(
+    ctx: &AppContext,
+    prefill_url: &str,
+    candidates: &[PolicyCandidate],
+    model: &str,
+) -> Result<(Arc<Worker>, LoadGuard), ApiError> {
+    if ctx.config.model.policy != PolicyKind::LoadBased {
+        let worker = select_decode_with_affinity(prefill_url, candidates).ok_or_else(|| {
+            ApiError::NoDecodeWorkersAvailable {
+                model: model.to_string(),
+            }
+        })?;
+        let guard = worker.load_guard();
+        return Ok((worker, guard));
+    }
+
+    let mut remaining = candidates.to_vec();
+    while let Some(worker) = select_decode_with_affinity(prefill_url, &remaining) {
+        let quota = remaining
+            .iter()
+            .find(|candidate| candidate.worker.id == worker.id)
+            .and_then(|candidate| candidate.load.as_ref())
+            .map(EngineLoadScorer::admission_quota)
+            .unwrap_or(usize::MAX);
+        if let Some(guard) = worker.try_load_guard(quota) {
+            return Ok((worker, guard));
+        }
+        remaining.retain(|candidate| candidate.worker.id != worker.id);
+    }
+    Err(ApiError::AdmissionOverloaded {
+        model: model.to_string(),
+    })
+}
+
 /// POST /v1/chat/completions — parse model from body, select a healthy
 /// worker via the per-model policy, then proxy the request. If the
 /// request opts into streaming (`stream: true`), we pipe SSE bytes back;
@@ -105,6 +179,9 @@ pub async fn chat_completions(
         .model
         .ok_or_else(|| ApiError::BadRequest("missing `model` field".into()))?;
     let model_id = ModelId(model_str.clone());
+    // Capture exactly once so Prefill and Decode routing consume one immutable
+    // load-monitor version even while gRPC reports arrive concurrently.
+    let load_snapshot = ctx.load_monitor.snapshot();
 
     // PD pool isolation: for PD-mode deployments, prefill traffic
     // selects from the prefill pool only. Plain-mode deployments fall
@@ -125,6 +202,21 @@ pub async fn chat_completions(
                 model: model_str.clone(),
             },
         })?;
+    let is_prefill_pool = workers
+        .iter()
+        .any(|worker| worker.mode() == WorkerMode::Prefill);
+    let candidates = policy_candidates(workers, &load_snapshot);
+    if candidates.is_empty() && load_snapshot.enabled {
+        return Err(if is_prefill_pool {
+            ApiError::NoFreshPrefillLoad {
+                model: model_str.clone(),
+            }
+        } else {
+            ApiError::NoFreshWorkerLoad {
+                model: model_str.clone(),
+            }
+        });
+    }
 
     let policy = ctx
         .policies
@@ -182,12 +274,13 @@ pub async fn chat_completions(
         .filter(|s| !s.is_empty());
     let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
         .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()));
-    let worker =
-        policy
-            .select(&workers, &selection_ctx)
-            .ok_or_else(|| ApiError::PolicySelectionFailed {
-                model: model_str.clone(),
-            })?;
+    let (worker, guard) = select_with_admission(
+        &ctx,
+        policy.as_ref(),
+        &candidates,
+        &selection_ctx,
+        &model_str,
+    )?;
 
     // PD-mode decoder affinity. When the selected prefill worker is
     // part of a PD-disagg deployment, also resolve the matching decode
@@ -201,29 +294,31 @@ pub async fn chat_completions(
     // decode peer to find). PD-mode requests that fail to resolve a
     // decode peer (`NoDecodeWorkersAvailable`) bubble up as 503 so
     // operators can alert on prefill-vs-decode pool imbalance.
-    let decode_peer: Option<Arc<Worker>> = if worker.mode() == WorkerMode::Prefill {
-        Some(
-            resolver
-                .decode_with_affinity(&model_id, &worker.url)
-                .map_err(|e| match e {
-                    PdResolveError::NoHealthyWorkers => ApiError::NoHealthyWorkers {
-                        model: model_str.clone(),
-                    },
-                    PdResolveError::NoDecodeWorkersAvailable => {
-                        ApiError::NoDecodeWorkersAvailable {
-                            model: model_str.clone(),
-                        }
-                    }
-                    PdResolveError::NoPrefillWorkersAvailable => {
-                        ApiError::NoPrefillWorkersAvailable {
-                            model: model_str.clone(),
-                        }
-                    }
-                })?,
-        )
-    } else {
-        None
-    };
+    let (decode_peer, decode_guard): (Option<Arc<Worker>>, Option<LoadGuard>) =
+        if worker.mode() == WorkerMode::Prefill {
+            let decode_workers = resolver.decode_candidates(&model_id).map_err(|e| match e {
+                PdResolveError::NoHealthyWorkers => ApiError::NoHealthyWorkers {
+                    model: model_str.clone(),
+                },
+                PdResolveError::NoDecodeWorkersAvailable => ApiError::NoDecodeWorkersAvailable {
+                    model: model_str.clone(),
+                },
+                PdResolveError::NoPrefillWorkersAvailable => ApiError::NoPrefillWorkersAvailable {
+                    model: model_str.clone(),
+                },
+            })?;
+            let decode_candidates = policy_candidates(decode_workers, &load_snapshot);
+            if decode_candidates.is_empty() && load_snapshot.enabled {
+                return Err(ApiError::NoFreshDecodeLoad {
+                    model: model_str.clone(),
+                });
+            }
+            let (decode_worker, decode_guard) =
+                select_decode_with_admission(&ctx, &worker.url, &decode_candidates, &model_str)?;
+            (Some(decode_worker), Some(decode_guard))
+        } else {
+            (None, None)
+        };
     let decode_hint_url: Option<String> = decode_peer.as_ref().map(|d| d.url.clone());
     let mut request_headers = headers;
     if let Some(url) = &decode_hint_url {
@@ -249,22 +344,18 @@ pub async fn chat_completions(
     let headers = request_headers;
 
     // Per-worker `active_requests` guard. The `ActiveLoadGuard` below
-    // sits beside this one: both track in-flight load, but the
-    // ActiveLoadGuard entry is per-request (with timeout-based janitor)
-    // while the worker-scoped counter is what the cache-aware policy
-    // reads. Both must drop at the same time — when the response stream
-    // ends, the client disconnects, or the handler returns an error. In
+    // sits beside this one for timeout cancellation and observability only;
+    // neither counter participates in scheduling. Both must drop together
+    // when the response stream ends, the client disconnects, or the handler
+    // returns an error. In
     // PD mode the pair moves into the spawned prefill task so prefill
     // load is tracked for the full duration of the KV transfer; in plain
     // mode the pair stays in this handler. Decode-load contribution is
     // 0 here: the active-load registry's decode axis is reserved for a
-    // future decode-side scheduler — current decode selection is
-    // host-affinity only.
-    let guard = worker.load_guard();
+    // decode-side lifecycle metrics.
     // Use the exact token count from the ingress tokenization when available;
-    // fall back to the byte-count heuristic for load-only policies that don't
-    // tokenize. The exact count makes the cache-aware load-imbalance fast-path
-    // accurate rather than off by the char/token ratio.
+    // fall back to the byte-count heuristic for policies that don't tokenize.
+    // This value is diagnostic and does not affect policy scoring.
     let prefill_load = request_tokens
         .as_ref()
         .map(|t| t.ids.len().max(1))
@@ -438,9 +529,8 @@ pub async fn chat_completions(
 
         // Synchronously await the decode worker. Its response is what
         // the client sees. The decode side gets its own LoadGuard so
-        // per-worker `active_requests` reflects decode-pool load for
-        // cache-aware-zmq decisions on the decode side.
-        let decode_guard = decode_worker.load_guard();
+        // Router-local in-flight metrics cover both PD phases.
+        let decode_guard = decode_guard.expect("PD dispatch reserves one Decode worker slot");
         if streaming {
             let stream_guards: Box<dyn Send + 'static> =
                 Box::new((decode_guard, make_duration_guard()));
@@ -620,17 +710,13 @@ pub async fn chat_completions(
     }
 }
 
-/// Estimate prefill-token count from the raw request body for use as
-/// the active-load `prefill_load` counter. Returns 1 at minimum so
-/// a registered request always shows up as "load > 0" — under-counting
-/// to zero would hide the request from the cache-aware policy's
-/// load-imbalance fast-path.
+/// Estimate prefill-token count from the raw request body for the local
+/// `prefill_load` diagnostic counter. Returns 1 at minimum so every registered
+/// request remains visible in metrics.
 ///
 /// This is a coarse approximation: we count the body length in bytes
 /// and divide by [`CHARS_PER_TOKEN_ESTIMATE`]. A future improvement is
-/// to thread the tokenizer's actual token count through (the
-/// cache-aware-zmq policy already tokenizes the prompt for tree
-/// matching — that count could be reused here).
+/// to use an exact tokenizer count on every request path.
 fn estimate_prefill_tokens(body: &Bytes) -> usize {
     (body.len() / CHARS_PER_TOKEN_ESTIMATE).max(1)
 }
@@ -679,8 +765,8 @@ struct BootstrapFields {
 ///
 /// `value` is the already-parsed request body when one is on hand (the
 /// cache-aware path parses once at ingress); it is consumed so the mutation
-/// reuses that parse. It is `None` only for a load-only policy in PD mode — a
-/// path that never parses at ingress — so the bootstrap injection re-parses
+/// reuses that parse. It is `None` for policies that do not need ingress
+/// tokenization, so the bootstrap injection re-parses
 /// the bytes here (matching the pre-refactor behavior). The body shape was
 /// validated by `parse_probe`; the non-object arm defends against a TOCTOU
 /// regression rather than panicking.
