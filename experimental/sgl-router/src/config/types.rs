@@ -113,7 +113,7 @@ pub enum PolicyKind {
     Random,
     #[value(name = "power_of_two")]
     PowerOfTwo,
-    /// Selects the currently least-loaded worker.
+    /// Selects by Engine-reported pressure and applies dynamic admission.
     #[value(name = "load_based")]
     LoadBased,
     /// Cache-aware routing fed by SGLang's ZMQ KV-cache event publisher.

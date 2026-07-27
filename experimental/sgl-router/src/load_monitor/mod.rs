@@ -1527,7 +1527,7 @@ mod tests {
     }
 
     /// A request's owned candidates keep one snapshot version while a later
-    /// report can switch least-load routing for the next request.
+    /// report can switch pressure-aware routing for the next request.
     #[tokio::test]
     async fn immutable_snapshot_drives_load_based_routing_switch() {
         use crate::policies::load_based::LoadBasedPolicy;
@@ -1544,7 +1544,7 @@ mod tests {
         report_a.ranks[0].num_running_reqs = 1;
         report_a.ranks[0].num_waiting_reqs = 0;
         let mut report_b = test_report("worker-b:30000", "source-b", 1, WorkerMode::Plain);
-        report_b.ranks[0].num_running_reqs = 8;
+        report_b.ranks[0].num_running_reqs = 10;
         report_b.ranks[0].num_waiting_reqs = 0;
         let binding_a = monitor.begin_stream(report_a).unwrap();
         let binding_b = monitor.begin_stream(report_b).unwrap();
@@ -1563,7 +1563,7 @@ mod tests {
         );
 
         let mut next_a = test_report("worker-a:30000", "source-a", 2, WorkerMode::Plain);
-        next_a.ranks[0].num_running_reqs = 9;
+        next_a.ranks[0].num_running_reqs = 10;
         next_a.ranks[0].num_waiting_reqs = 0;
         let mut next_b = test_report("worker-b:30000", "source-b", 2, WorkerMode::Plain);
         next_b.ranks[0].num_running_reqs = 0;

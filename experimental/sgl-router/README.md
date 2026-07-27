@@ -75,6 +75,10 @@ The first version uses a fixed 1-second report interval, 3-second freshness
 window, 15-second lease, and 2-second registration timeout. `load_based`,
 `power_of_two`, `cache_aware_zmq`, and sticky policies with a load-scored
 fallback require the monitor; round-robin and random can run without it.
+`load_based` converts each fresh aggregate into a pressure score using request
+occupancy, uncached-token queue delay, throughput, and the hottest DP rank's KV
+usage. Routing probability and Router-side admission quota both shrink as
+pressure rises; a fully pressured worker receives no new requests.
 
 The Snapshot endpoint returns one immutable, versioned capture with worker
 freshness, source and sequence metadata, complete DP-rank values, and aggregate
