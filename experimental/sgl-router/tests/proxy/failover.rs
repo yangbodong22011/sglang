@@ -134,9 +134,12 @@ async fn failover_when_one_worker_dies() {
             errs += 1;
         }
     }
-    // We expect exactly 1 error — the first call routed to w2 fails and opens
-    // its breaker; subsequent round-robin picks rotate among the 2 healthy
-    // workers since registry.healthy_workers_for filters out the open breaker.
-    assert_eq!(errs, 1, "exactly the first w2 pick should error");
-    assert_eq!(oks, 5, "remaining 5 picks should succeed via filtered RR");
+    // The first call routed to w2 is recovered by retrying one of the two
+    // alternate workers. The failure still opens w2's breaker, so subsequent
+    // requests skip it without needing another retry.
+    assert_eq!(
+        errs, 0,
+        "the first w2 failure should be recovered in-request"
+    );
+    assert_eq!(oks, 6, "all requests should succeed after one safe retry");
 }

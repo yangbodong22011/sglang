@@ -3,6 +3,7 @@
 
 //! HTTP proxy — forwards requests to the upstream SGLang worker.
 
+pub(crate) mod retry;
 pub mod sse;
 
 use crate::health::circuit_breaker::CircuitBreaker;
@@ -64,6 +65,10 @@ impl Proxy {
     /// misses both the wrapped reqwest timeout and the `io::ErrorKind::TimedOut`
     /// cases.
     fn classify_reqwest_error_for(worker: Url, e: reqwest::Error, path: &str) -> ApiError {
+        // Only connection-establishment failures are safe for request-level
+        // retry. A generic send/read failure may happen after the worker has
+        // already started computing.
+        let retryable_connect = e.is_connect();
         let source = anyhow::Error::new(e).context(format!("worker {worker}: post {path}"));
         let is_timeout = source.chain().any(|c| {
             c.downcast_ref::<reqwest::Error>()
@@ -75,7 +80,11 @@ impl Proxy {
         if is_timeout {
             ApiError::UpstreamTimeout { worker }
         } else {
-            ApiError::UpstreamUnreachable { worker, source }
+            ApiError::UpstreamUnreachable {
+                worker,
+                source,
+                retryable_connect,
+            }
         }
     }
 

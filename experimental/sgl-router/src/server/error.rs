@@ -30,6 +30,10 @@ pub enum ApiError {
         worker: reqwest::Url,
         #[source]
         source: anyhow::Error,
+        /// True only for a failure while establishing the connection. A
+        /// generic send/read failure may occur after compute has started and
+        /// is therefore not retryable.
+        retryable_connect: bool,
     },
 
     /// The worker started a response (status + headers received) but failed
@@ -182,7 +186,7 @@ impl IntoResponse for ApiError {
                 tracing::error!("internal error serving request: {e:#}");
                 "internal error".to_string()
             }
-            ApiError::UpstreamUnreachable { worker, source } => {
+            ApiError::UpstreamUnreachable { worker, source, .. } => {
                 tracing::warn!(
                     upstream = %worker,
                     error = %format_args!("{source:#}"),
@@ -312,6 +316,7 @@ mod tests {
         let err = ApiError::UpstreamUnreachable {
             worker: worker.clone(),
             source: anyhow::anyhow!("{secret}"),
+            retryable_connect: true,
         };
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

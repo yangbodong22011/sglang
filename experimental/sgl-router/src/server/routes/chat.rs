@@ -4,6 +4,7 @@
 use crate::discovery::{ModelId, WorkerMode};
 use crate::policies::registry::{PdPoolResolver, PdResolveError};
 use crate::policies::{request_tokens_for, RequestTokens, SelectionContext};
+use crate::proxy::retry::retry_reason;
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -87,6 +88,79 @@ impl Drop for RecordDurationOnDrop {
         self.metrics
             .observe_request_duration(&self.model, self.start.elapsed().as_secs_f64());
     }
+}
+
+type FirstByteHook = Box<dyn FnOnce() + Send + 'static>;
+
+/// Execute one plain-worker attempt and hold both load guards for the full
+/// response lifetime. Streaming attempts return after upstream headers; the
+/// guards then move into the SSE pump. Non-streaming attempts buffer the body,
+/// so the local tuple keeps them alive until the attempt completes.
+#[allow(clippy::too_many_arguments)]
+async fn forward_plain_attempt(
+    ctx: &AppContext,
+    worker: &Arc<Worker>,
+    headers: &HeaderMap,
+    body: Bytes,
+    streaming: bool,
+    model: &str,
+    prefill_load: usize,
+    on_first_byte: Option<FirstByteHook>,
+) -> Result<Response<Body>, ApiError> {
+    let guard = worker.load_guard();
+    let active_guard =
+        ctx.active_load
+            .register(worker.id.clone(), worker.url.clone(), prefill_load, 0);
+    let stale_token = active_guard.cancel_token().clone();
+
+    if streaming {
+        let stream_guards: Box<dyn Send + 'static> = Box::new((guard, active_guard));
+        let fetch = ctx.proxy.forward_streaming_to(
+            &worker.url,
+            &worker.breaker,
+            "/v1/chat/completions",
+            headers,
+            body,
+            Some(stream_guards),
+            on_first_byte,
+        );
+        tokio::select! {
+            biased;
+            r = fetch => r,
+            _ = stale_token.cancelled() => Err(ApiError::StaleRequestExpired { model: model.to_string() }),
+        }
+    } else {
+        let _holds: (LoadGuard, _) = (guard, active_guard);
+        let fetch = ctx.proxy.forward_json_to(
+            &worker.url,
+            &worker.breaker,
+            "/v1/chat/completions",
+            headers,
+            body,
+        );
+        tokio::select! {
+            biased;
+            r = fetch => r,
+            _ = stale_token.cancelled() => Err(ApiError::StaleRequestExpired { model: model.to_string() }),
+        }
+    }
+}
+
+/// Add an end-to-end duration guard only after retry selection is final.
+///
+/// Attaching it to the first streaming attempt would double-count a request
+/// when a retryable 502/503/504 response is discarded. The outer pump keeps
+/// the guard alive until the final response body ends while preserving chunks
+/// and body errors from the proxy's inner upstream pump.
+fn attach_stream_duration(response: Response<Body>, guard: RecordDurationOnDrop) -> Response<Body> {
+    let (parts, body) = response.into_parts();
+    let guarded_body = crate::proxy::sse::bytes_stream_to_body(
+        body.into_data_stream(),
+        Some(Box::new(guard)),
+        None,
+        None,
+    );
+    Response::from_parts(parts, guarded_body)
 }
 
 /// POST /v1/chat/completions — parse model from body, select a healthy
@@ -179,15 +253,21 @@ pub async fn chat_completions(
         .as_ref()
         .and_then(|s| headers.get(s.header_name.as_str()))
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty());
-    let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
-        .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()));
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let selection_ctx =
+        SelectionContext::with_routing_key(&model_id, Some(&body), routing_key.as_deref())
+            .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()));
     let worker =
         policy
             .select(&workers, &selection_ctx)
             .ok_or_else(|| ApiError::PolicySelectionFailed {
                 model: model_str.clone(),
             })?;
+    // Plain-mode request metrics and access logs follow the worker that
+    // produced the final client-facing attempt. PD mode keeps the original
+    // prefill attribution used before request-level retries were introduced.
+    let mut response_worker = Arc::clone(&worker);
 
     // PD-mode decoder affinity. When the selected prefill worker is
     // part of a PD-disagg deployment, also resolve the matching decode
@@ -248,19 +328,6 @@ pub async fn chat_completions(
     }
     let headers = request_headers;
 
-    // Per-worker `active_requests` guard. The `ActiveLoadGuard` below
-    // sits beside this one: both track in-flight load, but the
-    // ActiveLoadGuard entry is per-request (with timeout-based janitor)
-    // while the worker-scoped counter is what the cache-aware policy
-    // reads. Both must drop at the same time — when the response stream
-    // ends, the client disconnects, or the handler returns an error. In
-    // PD mode the pair moves into the spawned prefill task so prefill
-    // load is tracked for the full duration of the KV transfer; in plain
-    // mode the pair stays in this handler. Decode-load contribution is
-    // 0 here: the active-load registry's decode axis is reserved for a
-    // future decode-side scheduler — current decode selection is
-    // host-affinity only.
-    let guard = worker.load_guard();
     // Use the exact token count from the ingress tokenization when available;
     // fall back to the byte-count heuristic for load-only policies that don't
     // tokenize. The exact count makes the cache-aware load-imbalance fast-path
@@ -269,25 +336,6 @@ pub async fn chat_completions(
         .as_ref()
         .map(|t| t.ids.len().max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(&body));
-    let active_guard =
-        ctx.active_load
-            .register(worker.id.clone(), worker.url.clone(), prefill_load, 0);
-    // Snapshot the stale-request cancel token BEFORE moving the guard
-    // into the spawned prefill task / streaming pump / response future.
-    // The token is cheap to clone (it's an `Arc<...>` internally) and
-    // the chat handler races the client-facing fetch against
-    // `token.cancelled()` to surface a 504 `stale_request_expired` if
-    // the janitor expires the request mid-flight.
-    let stale_token = active_guard.cancel_token().clone();
-
-    // Snapshot the labels we need for metrics BEFORE moving the worker
-    // / model_str values into the per-branch fetch futures.
-    let metrics_worker_url = worker.url.clone();
-    let metrics_mode = match worker.mode() {
-        WorkerMode::Prefill => WorkerModeLabel::Prefill,
-        WorkerMode::Decode => WorkerModeLabel::Decode,
-        WorkerMode::Plain => WorkerModeLabel::Plain,
-    };
     let metrics_model = model_str.clone();
 
     // Builds the time-to-first-token hook the SSE pump fires when the first
@@ -398,6 +446,14 @@ pub async fn chat_completions(
         // shutdown behaviour).
         let bootstrap_room = bootstrap_room.expect("PD dispatch implies a resolved bootstrap room");
 
+        // Per-worker `active_requests` and per-request active-load guards for
+        // the detached prefill attempt. The decode attempt gets its own
+        // worker-scoped guard below.
+        let guard = worker.load_guard();
+        let active_guard =
+            ctx.active_load
+                .register(worker.id.clone(), worker.url.clone(), prefill_load, 0);
+        let stale_token = active_guard.cancel_token().clone();
         let prefill_url = worker.url.clone();
         let prefill_breaker = Arc::clone(&worker.breaker);
         let prefill_headers = headers.clone();
@@ -442,8 +498,7 @@ pub async fn chat_completions(
         // cache-aware-zmq decisions on the decode side.
         let decode_guard = decode_worker.load_guard();
         if streaming {
-            let stream_guards: Box<dyn Send + 'static> =
-                Box::new((decode_guard, make_duration_guard()));
+            let stream_guards: Box<dyn Send + 'static> = Box::new(decode_guard);
             let fetch = ctx.proxy.forward_streaming_to(
                 &decode_worker.url,
                 &decode_worker.breaker,
@@ -473,53 +528,73 @@ pub async fn chat_completions(
                 _ = stale_token.cancelled() => Err(ApiError::StaleRequestExpired { model: model_str }),
             }
         }
-    } else if streaming {
-        // Plain mode, streaming. Both guards ride the SSE pump until
-        // the body completes — see the matching comment in the
-        // non-streaming arm.
-        let stream_guards: Box<dyn Send + 'static> =
-            Box::new((guard, active_guard, make_duration_guard()));
-        let fetch = ctx.proxy.forward_streaming_to(
-            &worker.url,
-            &worker.breaker,
-            "/v1/chat/completions",
-            &headers,
-            outgoing_body,
-            Some(stream_guards),
-            Some(make_ttft_hook()),
-        );
-        // Bias `fetch` over the cancellation branch: a successful
-        // response that completes in the same poll as the token firing
-        // MUST win (returning 504 for a request that already has
-        // headers is a correctness regression). The cancellation
-        // branch only matters when fetch is still pending — at that
-        // point biasing the order is a wash.
-        tokio::select! {
-            biased;
-            r = fetch => r,
-            _ = stale_token.cancelled() => Err(ApiError::StaleRequestExpired { model: model_str }),
-        }
     } else {
-        // Plain mode, non-streaming. The handler awaits the full
-        // buffered response, so both guards live correctly in this
-        // scope. The tuple binding exists only to extend the guards'
-        // lifetime to the end of the function — the `forward_json_to`
-        // future does not need them (it does not return until the
-        // body is buffered).
-        let _holds: (LoadGuard, _) = (guard, active_guard);
-        let fetch = ctx.proxy.forward_json_to(
-            &worker.url,
-            &worker.breaker,
-            "/v1/chat/completions",
+        // Plain mode supports one conservative retry. The first worker is
+        // explicitly removed from the second policy selection even when its
+        // breaker threshold is greater than one, so "retry" can never mean
+        // replaying against the same backend.
+        let mut result = forward_plain_attempt(
+            &ctx,
+            &worker,
             &headers,
-            outgoing_body,
-        );
-        // Same `biased` order as the streaming arm.
-        tokio::select! {
-            biased;
-            r = fetch => r,
-            _ = stale_token.cancelled() => Err(ApiError::StaleRequestExpired { model: model_str }),
+            outgoing_body.clone(),
+            streaming,
+            &model_str,
+            prefill_load,
+            streaming.then(make_ttft_hook),
+        )
+        .await;
+
+        if let Some(reason) = retry_reason(&result) {
+            let alternate_candidates: Vec<_> = workers
+                .iter()
+                .filter(|candidate| candidate.id != worker.id)
+                .cloned()
+                .collect();
+            if let Some(alternate) = policy.select(&alternate_candidates, &selection_ctx) {
+                tracing::warn!(
+                    model = %model_str,
+                    failed_worker = %worker.url,
+                    retry_worker = %alternate.url,
+                    reason = reason.as_str(),
+                    attempt = 2_u8,
+                    "retrying request on a different worker",
+                );
+                // Drop a retryable streaming error response before starting
+                // the second attempt so its SSE pump and load guards are
+                // released. No bytes from it were exposed to the client.
+                drop(result);
+                response_worker = Arc::clone(&alternate);
+                result = forward_plain_attempt(
+                    &ctx,
+                    &alternate,
+                    &headers,
+                    outgoing_body,
+                    streaming,
+                    &model_str,
+                    prefill_load,
+                    streaming.then(make_ttft_hook),
+                )
+                .await;
+            }
         }
+        result
+    };
+
+    // Streaming duration begins at ingress but its drop guard is attached only
+    // to the final response body. This avoids double-counting a discarded
+    // retryable error response from the first attempt.
+    let result = if streaming {
+        result.map(|response| attach_stream_duration(response, make_duration_guard()))
+    } else {
+        result
+    };
+
+    let metrics_worker_url = response_worker.url.clone();
+    let metrics_mode = match response_worker.mode() {
+        WorkerMode::Prefill => WorkerModeLabel::Prefill,
+        WorkerMode::Decode => WorkerModeLabel::Decode,
+        WorkerMode::Plain => WorkerModeLabel::Plain,
     };
 
     // Record the dispatch outcome AFTER we know whether the upstream
@@ -569,7 +644,7 @@ pub async fn chat_completions(
     // HTTP status is counted into `responses_total` by the edge middleware
     // (app.rs), not here — the old per-handler site skipped early exits.
     let elapsed = start.elapsed();
-    if !streaming {
+    if !streaming || result.is_err() {
         ctx.metrics
             .observe_request_duration(&metrics_model, elapsed.as_secs_f64());
     }
