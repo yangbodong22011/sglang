@@ -49,7 +49,8 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
             }
         })
         .collect();
-    let body = ctx.metrics.render_with_workers(&workers);
+    let mut body = ctx.metrics.render_with_workers(&workers);
+    body.push_str(&ctx.load_monitor.render_prometheus());
     (
         StatusCode::OK,
         [(CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],

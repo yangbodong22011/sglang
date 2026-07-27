@@ -86,6 +86,7 @@ fn build_ctx(url: String) -> Arc<AppContext> {
             Arc::new(HashTree::new()),
             Arc::clone(&tokenizers),
             BlockSizeOracle::new(),
+            sgl_router::workers::load_monitor::LoadMonitor::with_defaults(Arc::clone(&registry)),
         )
         .unwrap(),
     );

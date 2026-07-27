@@ -1394,9 +1394,10 @@ async fn janitor_expiry_returns_504_stale_request_expired() {
         cfg,
         tokenizers,
         proxy,
-        registry,
+        Arc::clone(&registry),
         policies,
         active_load,
+        sgl_router::workers::load_monitor::LoadMonitor::with_defaults(registry),
     ));
     let app = build_router(ctx);
 

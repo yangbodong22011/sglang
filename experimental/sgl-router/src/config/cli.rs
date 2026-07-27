@@ -190,11 +190,11 @@ impl Cli {
             let fallback_policy = self.sticky_fallback_policy.unwrap_or(d.fallback_policy);
             if matches!(
                 fallback_policy,
-                PolicyKind::Sticky | PolicyKind::CacheAwareZmq
+                PolicyKind::Sticky | PolicyKind::CacheAwareZmq | PolicyKind::LoadAware
             ) {
                 return Err(anyhow!(
                     "--sticky-fallback-policy must be one of round_robin / random / \
-                     power_of_two / load_based; cache_aware_zmq and sticky are not allowed"
+                     power_of_two / load_based; load_aware, cache_aware_zmq, and sticky are not allowed"
                 ));
             }
             let idle_secs = self.sticky_idle_secs.unwrap_or(d.idle_secs);
@@ -668,6 +668,18 @@ mod tests {
         assert_eq!(c.model.policy, PolicyKind::LoadBased);
     }
 
+    #[test]
+    fn parses_load_aware_policy() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--policy",
+            "load_aware",
+        ]))
+        .unwrap();
+        assert_eq!(c.model.policy, PolicyKind::LoadAware);
+    }
+
     /// clap rejects `--cb-threshold 0` because the field is `NonZeroU32`.
     #[test]
     fn rejects_zero_cb_threshold() {
@@ -902,6 +914,21 @@ mod tests {
             err.contains("--sticky-fallback-policy must be one of"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_load_aware_as_sticky_fallback() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "sticky",
+            "--sticky-fallback-policy",
+            "load_aware",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("load_aware"), "got: {err}");
     }
 
     #[test]

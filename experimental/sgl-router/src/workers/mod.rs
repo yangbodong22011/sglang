@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod introspect;
+pub mod load_monitor;
 pub mod manager;
 pub mod registry;
 pub mod worker;

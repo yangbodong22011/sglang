@@ -98,6 +98,11 @@ async fn main() -> Result<()> {
     );
 
     let registry = Arc::new(sgl_router::workers::WorkerRegistry::default());
+    // LoadMonitor owns a lock-free immutable snapshot of SGLang's
+    // `/v1/loads` data. It is cheap to construct for every configuration;
+    // the polling task is started only for the `load_aware` policy.
+    let load_monitor =
+        sgl_router::workers::load_monitor::LoadMonitor::with_defaults(Arc::clone(&registry));
 
     // Build the KV-event index up front so the cache-aware-zmq policy can
     // share its `HashTree` handle + `BlockSizeOracle`. When no model uses
@@ -117,6 +122,7 @@ async fn main() -> Result<()> {
             kv_index.tree(),
             Arc::clone(&tokenizers),
             Arc::clone(&block_size_oracle),
+            Arc::clone(&load_monitor),
         )
         .context("build policy registry")?,
     );
@@ -155,6 +161,8 @@ async fn main() -> Result<()> {
         kv_index_opt,
         Some(Arc::clone(&active_load)),
     ));
+    let load_monitor_handle = (cfg.model.policy == sgl_router::config::PolicyKind::LoadAware)
+        .then(|| load_monitor.spawn());
 
     let proxy = Arc::new(
         sgl_router::proxy::Proxy::new(std::time::Duration::from_secs(
@@ -171,6 +179,7 @@ async fn main() -> Result<()> {
             registry,
             policies,
             active_load,
+            load_monitor,
         ),
     );
     ctx.mark_ready();
@@ -194,6 +203,9 @@ async fn main() -> Result<()> {
     // exits — useful for tracing tail logs.
     discovery_handle.abort();
     manager_handle.abort();
+    if let Some(handle) = load_monitor_handle {
+        handle.shutdown().await;
+    }
     janitor_handle.shutdown().await;
     server_result
 }

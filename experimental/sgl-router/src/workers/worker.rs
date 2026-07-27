@@ -47,6 +47,16 @@ impl LoadGuard {
         counter.fetch_add(1, Ordering::Relaxed);
         Self { counter }
     }
+
+    /// Atomically reserve one in-flight slot without exceeding `limit`.
+    fn try_new(counter: Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < limit).then(|| current + 1)
+            })
+            .ok()
+            .map(|_| Self { counter })
+    }
 }
 
 impl Drop for LoadGuard {
@@ -164,6 +174,14 @@ impl Worker {
     pub fn load_guard(&self) -> LoadGuard {
         LoadGuard::new(self.active_requests.clone())
     }
+
+    /// Reserve one request slot only when the current Router-side in-flight
+    /// count is below the dynamic engine-load quota.  `fetch_update` makes
+    /// check-and-increment one atomic operation, so concurrent requests cannot
+    /// all observe the same last free slot.
+    pub fn try_load_guard(&self, limit: usize) -> Option<LoadGuard> {
+        LoadGuard::try_new(self.active_requests.clone(), limit)
+    }
 }
 
 impl std::fmt::Debug for Worker {
@@ -200,6 +218,22 @@ mod tests {
         assert_eq!(w.active_load(), 1);
         drop(g2);
         assert_eq!(w.active_load(), 0);
+    }
+
+    #[test]
+    fn try_load_guard_enforces_quota_atomically() {
+        let w = Worker::new(WorkerSpec {
+            id: WorkerId("w".into()),
+            url: "http://x".into(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![],
+            bootstrap_port: None,
+        });
+        let first = w.try_load_guard(1).expect("first slot");
+        assert!(w.try_load_guard(1).is_none());
+        drop(first);
+        assert!(w.try_load_guard(1).is_some());
+        assert!(w.try_load_guard(0).is_none());
     }
 
     #[test]

@@ -67,6 +67,11 @@ pub enum ApiError {
     #[error("no decode workers available for model {model}")]
     NoDecodeWorkersAvailable { model: String },
 
+    /// Every candidate's pressure-derived concurrent-request quota is full
+    /// (or zero at the configured shed threshold).
+    #[error("all workers are over admission quota for model {model}")]
+    AdmissionOverloaded { model: String },
+
     /// A request whose lifetime exceeded `stale_request_timeout` — the
     /// active-load janitor force-expired the in-flight bookkeeping
     /// AND fired the per-request cancellation token, which the chat
@@ -131,6 +136,9 @@ impl ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no_decode_workers_available",
             ),
+            ApiError::AdmissionOverloaded { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "admission_overloaded")
+            }
             ApiError::StaleRequestExpired { .. } => {
                 (StatusCode::GATEWAY_TIMEOUT, "stale_request_expired")
             }
@@ -220,6 +228,14 @@ impl IntoResponse for ApiError {
                     "service unavailable",
                 );
                 "no decode workers available for the requested model".to_string()
+            }
+            ApiError::AdmissionOverloaded { model } => {
+                tracing::warn!(
+                    model = %model,
+                    reason = "admission_overloaded",
+                    "all workers reached their pressure-derived admission quota",
+                );
+                "all workers are currently overloaded".to_string()
             }
             ApiError::StaleRequestExpired { model } => {
                 tracing::warn!(

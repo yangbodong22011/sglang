@@ -5,6 +5,7 @@ pub mod active_load;
 pub mod cache_aware_zmq;
 pub mod factory;
 pub mod kv_events;
+pub mod load_aware;
 pub mod load_based;
 pub mod power_of_two;
 pub mod random;

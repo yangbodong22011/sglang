@@ -8,6 +8,7 @@ use crate::policies::PolicyRegistry;
 use crate::proxy::Proxy;
 use crate::server::metrics::MetricsRegistry;
 use crate::tokenizer::TokenizerRegistry;
+use crate::workers::load_monitor::LoadMonitor;
 use crate::workers::WorkerRegistry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +25,9 @@ pub struct AppContext {
     /// policy (which reads per-worker load when scoring candidates), and
     /// the stale-request janitor (which sweeps expired entries).
     pub active_load: Arc<ActiveLoadRegistry>,
+    /// Latest immutable engine-side load snapshot used by `load_aware`
+    /// routing and dynamic admission.
+    pub load_monitor: Arc<LoadMonitor>,
     /// Lightweight Prometheus-format metrics registry served via
     /// `/metrics`. Shared with the chat handler (requests_total),
     /// cache-aware-zmq policy (overlap_blocks), active-load registry
@@ -45,9 +49,10 @@ impl AppContext {
             config,
             tokenizers,
             proxy,
-            registry,
+            Arc::clone(&registry),
             policies,
             ActiveLoadRegistry::with_defaults(),
+            LoadMonitor::with_defaults(Arc::clone(&registry)),
         )
     }
 
@@ -62,6 +67,7 @@ impl AppContext {
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
         active_load: Arc<ActiveLoadRegistry>,
+        load_monitor: Arc<LoadMonitor>,
     ) -> Self {
         let metrics = MetricsRegistry::new();
         // Wire the per-worker active-load gauge so `sgl_router_active_load`
@@ -81,6 +87,7 @@ impl AppContext {
             registry,
             policies,
             active_load,
+            load_monitor,
             metrics,
             ready: AtomicBool::new(false),
         }
@@ -126,6 +133,7 @@ impl AppContext {
             registry: Arc::new(WorkerRegistry::default()),
             policies: Arc::new(PolicyRegistry::default()),
             active_load: ActiveLoadRegistry::with_defaults(),
+            load_monitor: LoadMonitor::with_defaults(Arc::new(WorkerRegistry::default())),
             metrics: MetricsRegistry::new(),
             ready: AtomicBool::new(false),
         }

@@ -3,7 +3,7 @@
 
 use crate::discovery::{ModelId, WorkerMode};
 use crate::policies::registry::{PdPoolResolver, PdResolveError};
-use crate::policies::{request_tokens_for, RequestTokens, SelectionContext};
+use crate::policies::{request_tokens_for, Policy, RequestTokens, SelectionContext};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -87,6 +87,45 @@ impl Drop for RecordDurationOnDrop {
         self.metrics
             .observe_request_duration(&self.model, self.start.elapsed().as_secs_f64());
     }
+}
+
+/// Select and reserve one Router-side in-flight slot.
+///
+/// `load_aware` uses the engine snapshot's dynamic quota. The atomic
+/// [`Worker::try_load_guard`] closes the race between checking quota and
+/// incrementing in-flight load; if another request wins the last slot, this
+/// function removes that worker and asks the weighted policy to select again.
+fn select_with_admission(
+    ctx: &AppContext,
+    policy: &dyn Policy,
+    workers: &[Arc<Worker>],
+    selection_ctx: &SelectionContext<'_>,
+    model: &str,
+) -> Result<(Arc<Worker>, LoadGuard), ApiError> {
+    if ctx.config.model.policy != crate::config::PolicyKind::LoadAware {
+        let worker = policy.select(workers, selection_ctx).ok_or_else(|| {
+            ApiError::PolicySelectionFailed {
+                model: model.to_string(),
+            }
+        })?;
+        let guard = worker.load_guard();
+        return Ok((worker, guard));
+    }
+
+    let mut candidates = workers.to_vec();
+    while let Some(worker) = policy.select(&candidates, selection_ctx) {
+        let quota = ctx
+            .load_monitor
+            .admission_quota(&worker.id, std::time::Instant::now())
+            .unwrap_or(usize::MAX);
+        if let Some(guard) = worker.try_load_guard(quota) {
+            return Ok((worker, guard));
+        }
+        candidates.retain(|candidate| candidate.id != worker.id);
+    }
+    Err(ApiError::AdmissionOverloaded {
+        model: model.to_string(),
+    })
 }
 
 /// POST /v1/chat/completions — parse model from body, select a healthy
@@ -182,12 +221,8 @@ pub async fn chat_completions(
         .filter(|s| !s.is_empty());
     let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
         .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()));
-    let worker =
-        policy
-            .select(&workers, &selection_ctx)
-            .ok_or_else(|| ApiError::PolicySelectionFailed {
-                model: model_str.clone(),
-            })?;
+    let (worker, guard) =
+        select_with_admission(&ctx, policy.as_ref(), &workers, &selection_ctx, &model_str)?;
 
     // PD-mode decoder affinity. When the selected prefill worker is
     // part of a PD-disagg deployment, also resolve the matching decode
@@ -201,9 +236,32 @@ pub async fn chat_completions(
     // decode peer to find). PD-mode requests that fail to resolve a
     // decode peer (`NoDecodeWorkersAvailable`) bubble up as 503 so
     // operators can alert on prefill-vs-decode pool imbalance.
-    let decode_peer: Option<Arc<Worker>> = if worker.mode() == WorkerMode::Prefill {
-        Some(
-            resolver
+    let (decode_peer, decode_admission_guard): (Option<Arc<Worker>>, Option<LoadGuard>) = if worker
+        .mode()
+        == WorkerMode::Prefill
+    {
+        if ctx.config.model.policy == crate::config::PolicyKind::LoadAware {
+            let decode_candidates = resolver.decode_candidates(&model_id).map_err(|e| match e {
+                PdResolveError::NoHealthyWorkers => ApiError::NoHealthyWorkers {
+                    model: model_str.clone(),
+                },
+                PdResolveError::NoDecodeWorkersAvailable => ApiError::NoDecodeWorkersAvailable {
+                    model: model_str.clone(),
+                },
+                PdResolveError::NoPrefillWorkersAvailable => ApiError::NoPrefillWorkersAvailable {
+                    model: model_str.clone(),
+                },
+            })?;
+            let (decode, decode_guard) = select_with_admission(
+                &ctx,
+                policy.as_ref(),
+                &decode_candidates,
+                &selection_ctx,
+                &model_str,
+            )?;
+            (Some(decode), Some(decode_guard))
+        } else {
+            let decode = resolver
                 .decode_with_affinity(&model_id, &worker.url)
                 .map_err(|e| match e {
                     PdResolveError::NoHealthyWorkers => ApiError::NoHealthyWorkers {
@@ -219,10 +277,12 @@ pub async fn chat_completions(
                             model: model_str.clone(),
                         }
                     }
-                })?,
-        )
+                })?;
+            let decode_guard = decode.load_guard();
+            (Some(decode), Some(decode_guard))
+        }
     } else {
-        None
+        (None, None)
     };
     let decode_hint_url: Option<String> = decode_peer.as_ref().map(|d| d.url.clone());
     let mut request_headers = headers;
@@ -260,7 +320,6 @@ pub async fn chat_completions(
     // 0 here: the active-load registry's decode axis is reserved for a
     // future decode-side scheduler — current decode selection is
     // host-affinity only.
-    let guard = worker.load_guard();
     // Use the exact token count from the ingress tokenization when available;
     // fall back to the byte-count heuristic for load-only policies that don't
     // tokenize. The exact count makes the cache-aware load-imbalance fast-path
@@ -440,7 +499,8 @@ pub async fn chat_completions(
         // the client sees. The decode side gets its own LoadGuard so
         // per-worker `active_requests` reflects decode-pool load for
         // cache-aware-zmq decisions on the decode side.
-        let decode_guard = decode_worker.load_guard();
+        let decode_guard =
+            decode_admission_guard.expect("PD decode selection always reserves an admission slot");
         if streaming {
             let stream_guards: Box<dyn Send + 'static> =
                 Box::new((decode_guard, make_duration_guard()));
