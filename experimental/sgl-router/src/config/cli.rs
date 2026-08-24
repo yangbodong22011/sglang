@@ -14,7 +14,7 @@ use crate::config::{
     resolve_mode, ActiveLoadConfig, CacheAwareConfig, CircuitBreakerConfig, Config,
     DiscoveryBackend, K8sDiscoveryConfig, KvIndexerEndpointConfig, LogFormat, ModelConfig,
     ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, StaticUrlsDiscoveryConfig,
-    StickyConfig,
+    StickyConfig, ValkeyRadixEndpointConfig,
 };
 
 const DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS: u64 = 100;
@@ -87,6 +87,20 @@ pub struct Cli {
     /// `--kv-indexer-endpoint`; defaults to 32.
     #[arg(long)]
     pub kv_indexer_query_max_inflight: Option<usize>,
+    /// Valkey connection URL for the native Radix Tree placement provider.
+    /// Mutually exclusive with `--kv-indexer-endpoint`.
+    #[arg(long)]
+    pub valkey_url: Option<String>,
+    /// Top-level Valkey Radix Tree key. Defaults to
+    /// `kv:{<model-id>}:placement` when `--valkey-url` is configured.
+    #[arg(long)]
+    pub valkey_radix_key: Option<String>,
+    /// Valkey RPREFIXES deadline in milliseconds. Requires `--valkey-url`.
+    #[arg(long)]
+    pub valkey_query_timeout_ms: Option<u64>,
+    /// Maximum concurrent Valkey RPREFIXES queries. Requires `--valkey-url`.
+    #[arg(long)]
+    pub valkey_query_max_inflight: Option<usize>,
 
     // ---- sticky-session policy (only used by `--policy sticky`) ----
     /// Request header carrying the routing key for sticky-session routing.
@@ -178,7 +192,11 @@ impl Cli {
             || self.balance_rel_threshold.is_some()
             || self.kv_indexer_endpoint.is_some()
             || self.kv_indexer_query_timeout_ms.is_some()
-            || self.kv_indexer_query_max_inflight.is_some();
+            || self.kv_indexer_query_max_inflight.is_some()
+            || self.valkey_url.is_some()
+            || self.valkey_radix_key.is_some()
+            || self.valkey_query_timeout_ms.is_some()
+            || self.valkey_query_max_inflight.is_some();
         if tuned_cache_aware && self.policy != PolicyKind::CacheAwareZmq {
             return Err(anyhow!(
                 "cache-aware tuning flags require --policy cache_aware_zmq"
@@ -203,6 +221,30 @@ impl Cli {
             return Err(anyhow!(
                 "--kv-indexer-query-max-inflight requires --kv-indexer-endpoint"
             ));
+        }
+        if self.kv_indexer_endpoint.is_some() && self.valkey_url.is_some() {
+            return Err(anyhow!(
+                "--kv-indexer-endpoint and --valkey-url are mutually exclusive prefix providers"
+            ));
+        }
+        if self.valkey_query_timeout_ms == Some(0) {
+            return Err(anyhow!(
+                "--valkey-query-timeout-ms must be greater than zero"
+            ));
+        }
+        if self.valkey_query_timeout_ms.is_some() && self.valkey_url.is_none() {
+            return Err(anyhow!("--valkey-query-timeout-ms requires --valkey-url"));
+        }
+        if self.valkey_query_max_inflight == Some(0) {
+            return Err(anyhow!(
+                "--valkey-query-max-inflight must be greater than zero"
+            ));
+        }
+        if self.valkey_query_max_inflight.is_some() && self.valkey_url.is_none() {
+            return Err(anyhow!("--valkey-query-max-inflight requires --valkey-url"));
+        }
+        if self.valkey_radix_key.is_some() && self.valkey_url.is_none() {
+            return Err(anyhow!("--valkey-radix-key requires --valkey-url"));
         }
         let tuned_sticky = self.routing_key_header.is_some()
             || self.sticky_fallback_policy.is_some()
@@ -279,6 +321,12 @@ impl Cli {
         let kv_indexer_query_max_inflight = self
             .kv_indexer_query_max_inflight
             .unwrap_or(DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT);
+        let valkey_query_timeout_ms = self
+            .valkey_query_timeout_ms
+            .unwrap_or(DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS);
+        let valkey_query_max_inflight = self
+            .valkey_query_max_inflight
+            .unwrap_or(DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT);
         let cache_aware = if tuned_cache_aware {
             let d = CacheAwareConfig::default();
             Some(CacheAwareConfig {
@@ -293,6 +341,14 @@ impl Cli {
                     url,
                     query_timeout_ms: kv_indexer_query_timeout_ms,
                     query_max_inflight: kv_indexer_query_max_inflight,
+                }),
+                valkey_radix_endpoint: self.valkey_url.map(|url| ValkeyRadixEndpointConfig {
+                    url,
+                    key: self
+                        .valkey_radix_key
+                        .unwrap_or_else(|| format!("kv:{{{}}}:placement", self.model_id)),
+                    query_timeout_ms: valkey_query_timeout_ms,
+                    query_max_inflight: valkey_query_max_inflight,
                 }),
             })
         } else {
@@ -895,6 +951,70 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("must be greater than zero"));
+    }
+
+    #[test]
+    fn valkey_radix_reuses_cache_aware_policy_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "cache_aware_zmq",
+            "--valkey-url",
+            "redis://valkey:6379",
+            "--valkey-query-timeout-ms",
+            "80",
+            "--valkey-query-max-inflight",
+            "19",
+        ]))
+        .unwrap();
+        let cache = c.model.cache_aware.expect("cache-aware config");
+        let valkey = cache.valkey_radix_endpoint.expect("Valkey config");
+        assert_eq!(valkey.url, "redis://valkey:6379");
+        assert_eq!(valkey.key, "kv:{qwen3-0.6b}:placement");
+        assert_eq!(valkey.query_timeout_ms, 80);
+        assert_eq!(valkey.query_max_inflight, 19);
+    }
+
+    #[test]
+    fn valkey_radix_key_can_be_overridden() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "cache_aware_zmq",
+            "--valkey-url",
+            "redis://valkey:6379",
+            "--valkey-radix-key",
+            "placement:{tenant-a}",
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.model
+                .cache_aware
+                .unwrap()
+                .valkey_radix_endpoint
+                .unwrap()
+                .key,
+            "placement:{tenant-a}"
+        );
+    }
+
+    #[test]
+    fn valkey_and_grpc_indexer_are_mutually_exclusive() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "cache_aware_zmq",
+            "--kv-indexer-endpoint",
+            "http://indexer:50051",
+            "--valkey-url",
+            "redis://valkey:6379",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mutually exclusive"), "got: {err}");
     }
 
     #[test]

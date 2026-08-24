@@ -98,22 +98,45 @@ async fn main() -> Result<()> {
     );
 
     let registry = Arc::new(sgl_router::workers::WorkerRegistry::default());
-    let prefix_index = cfg
-        .model
-        .cache_aware
-        .as_ref()
-        .and_then(|cache| cache.kv_indexer_endpoint.as_ref())
-        .map(|indexer| {
+    let mut indexer_status_registry = None;
+    let prefix_provider: Option<Arc<dyn sgl_router::prefix_provider::PrefixMatchProvider>> =
+        if let Some(indexer) = cfg
+            .model
+            .cache_aware
+            .as_ref()
+            .and_then(|cache| cache.kv_indexer_endpoint.as_ref())
+        {
             let config = sgl_kv_indexer::PrefixIndexConfig {
                 endpoint: indexer.url.clone(),
                 query_deadline: std::time::Duration::from_millis(indexer.query_timeout_ms),
                 max_inflight: indexer.query_max_inflight,
             };
-            sgl_kv_indexer::GrpcPrefixIndex::new(config)
-                .map(Arc::new)
-                .context("configure KV Indexer client")
-        })
-        .transpose()?;
+            let provider = Arc::new(
+                sgl_kv_indexer::GrpcPrefixIndex::new(config)
+                    .context("configure KV Indexer client")?,
+            );
+            indexer_status_registry = Some(provider.status_registry());
+            Some(provider)
+        } else if let Some(valkey) = cfg
+            .model
+            .cache_aware
+            .as_ref()
+            .and_then(|cache| cache.valkey_radix_endpoint.as_ref())
+        {
+            let provider = sgl_kv_indexer::ValkeyRadixPrefixIndex::connect(
+                sgl_kv_indexer::ValkeyRadixConfig {
+                    url: valkey.url.clone(),
+                    key: valkey.key.as_bytes().to_vec(),
+                    query_deadline: std::time::Duration::from_millis(valkey.query_timeout_ms),
+                    max_inflight: valkey.query_max_inflight,
+                },
+            )
+            .await
+            .context("configure Valkey Radix prefix provider")?;
+            Some(Arc::new(provider))
+        } else {
+            None
+        };
 
     // Build the KV-event index up front so the cache-aware-zmq policy can
     // share its `HashTree` handle + `BlockSizeOracle`. An external Indexer makes
@@ -124,7 +147,7 @@ async fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .expect("default http client builds");
-    let kv_index = if prefix_index.is_some() {
+    let kv_index = if prefix_provider.is_some() {
         sgl_router::policies::kv_events::KvEventIndex::new_metadata_only_with_http_and_oracle(
             kv_event_http,
             Arc::clone(&block_size_oracle),
@@ -184,7 +207,7 @@ async fn main() -> Result<()> {
     // compared with the Indexer response. Reuse SGLang's upstream `/v1/loads`
     // endpoint rather than introducing a second reporting subsystem.
     let worker_loads = Arc::new(sgl_router::worker_load::WorkerLoadRegistry::default());
-    let load_poller_handle = prefix_index.as_ref().map(|_| {
+    let load_poller_handle = prefix_provider.as_ref().map(|_| {
         sgl_router::worker_load::spawn_poller(
             Arc::clone(&registry),
             Arc::clone(&worker_loads),
@@ -207,7 +230,8 @@ async fn main() -> Result<()> {
         policies,
         active_load,
     );
-    app_ctx.prefix_index = prefix_index;
+    app_ctx.prefix_provider = prefix_provider;
+    app_ctx.indexer_status_registry = indexer_status_registry;
     app_ctx.block_size_oracle = block_size_oracle;
     app_ctx.worker_loads = worker_loads;
     let ctx = Arc::new(app_ctx);

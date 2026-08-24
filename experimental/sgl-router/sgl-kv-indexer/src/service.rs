@@ -779,7 +779,7 @@ pub(crate) fn compute_prefix_response(
 /// The reusable prefix length for one worker: a safe lower bound on what it can
 /// serve. Returns 0 (the worker is excluded) when a component-aware store lacks a
 /// spec or the spec carries an unusable rule.
-pub(crate) fn compute_worker_prefix(
+pub fn compute_worker_prefix(
     spec: Option<&WorkerCacheSpec>,
     blocks: &[Option<BlockComponents>],
 ) -> u32 {

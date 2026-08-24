@@ -3,6 +3,7 @@
 
 use sgl_kv_indexer::bridge::{run_bridge_until, BridgeConfig};
 use sgl_kv_indexer::{run_recoverable_bridge_fleet_until, shutdown_signal, BridgeFleetConfig};
+use sgl_kv_indexer::{run_valkey_bridge_fleet_until, ValkeyBridgeFleetConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -12,7 +13,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    if let Some(config) = BridgeFleetConfig::from_env()? {
+    if let Some(config) = ValkeyBridgeFleetConfig::from_env()? {
+        run_valkey_bridge_fleet_until(config, shutdown_signal()).await?;
+    } else if let Some(config) = BridgeFleetConfig::from_env()? {
         run_recoverable_bridge_fleet_until(config, shutdown_signal()).await?;
     } else {
         let config = BridgeConfig::from_env()?;

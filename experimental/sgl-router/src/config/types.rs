@@ -166,6 +166,15 @@ pub struct KvIndexerEndpointConfig {
     pub query_max_inflight: usize,
 }
 
+/// Valkey native Radix Tree prefix provider settings.
+#[derive(Debug, Clone)]
+pub struct ValkeyRadixEndpointConfig {
+    pub url: String,
+    pub key: String,
+    pub query_timeout_ms: u64,
+    pub query_max_inflight: usize,
+}
+
 /// Per-model cache-aware tuning.
 #[derive(Debug, Clone)]
 pub struct CacheAwareConfig {
@@ -186,6 +195,9 @@ pub struct CacheAwareConfig {
     /// Optional external KV Indexer client configuration. When configured, it
     /// replaces the local ZMQ radix tree as the cache signal.
     pub kv_indexer_endpoint: Option<KvIndexerEndpointConfig>,
+    /// Optional Valkey Radix Tree provider. Mutually exclusive with the gRPC
+    /// KV Indexer and backed by the same Router prefix-provider interface.
+    pub valkey_radix_endpoint: Option<ValkeyRadixEndpointConfig>,
 }
 
 impl Default for CacheAwareConfig {
@@ -195,6 +207,7 @@ impl Default for CacheAwareConfig {
             balance_abs_threshold: default_balance_abs(),
             balance_rel_threshold: default_balance_rel(),
             kv_indexer_endpoint: None,
+            valkey_radix_endpoint: None,
         }
     }
 }

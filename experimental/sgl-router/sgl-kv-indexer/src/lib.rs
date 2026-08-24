@@ -11,6 +11,7 @@ pub mod recovery;
 pub mod snapshot;
 pub mod status;
 mod stream;
+pub mod valkey;
 
 pub mod pb {
     tonic::include_proto!("kv_indexer.v1");
@@ -30,8 +31,8 @@ pub use client::{
 pub use memory_backend::InMemoryKvIndexerBackend;
 pub use recovery::{run_recoverable_bridge_fleet_until, BridgeFleetConfig};
 pub use service::{
-    component_bit, server_builder, BlockComponents, KvIndexerBackend, KvIndexerService,
-    WorkerPrefixInput, COMPONENT_FULL, COMPONENT_MAMBA, COMPONENT_SWA,
+    component_bit, compute_worker_prefix, server_builder, BlockComponents, KvIndexerBackend,
+    KvIndexerService, WorkerPrefixInput, COMPONENT_FULL, COMPONENT_MAMBA, COMPONENT_SWA,
     DEFAULT_PREFIX_QUERY_MAX_INFLIGHT, MAX_CONCURRENT_STREAMS, MAX_GRPC_DECODING_MESSAGE_SIZE,
 };
 pub use shutdown::shutdown_signal;
@@ -43,3 +44,7 @@ pub use status::{
 /// Re-exported because [`PrefixIndexError::Rejected`] carries it, so callers can
 /// match on a rejection without depending on tonic.
 pub use tonic::Code as RpcCode;
+pub use valkey::{
+    run_valkey_bridge_fleet_until, ValkeyBridgeFleetConfig, ValkeyRadixConfig,
+    ValkeyRadixPrefixIndex,
+};

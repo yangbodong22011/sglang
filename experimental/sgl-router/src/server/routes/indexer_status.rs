@@ -13,14 +13,13 @@ pub async fn report(
     State(ctx): State<Arc<AppContext>>,
     Json(report): Json<IndexerStatusReport>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let Some(index) = ctx.prefix_index.as_ref() else {
+    let Some(registry) = ctx.indexer_status_registry.as_ref() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "external KV Indexer is not configured".into(),
         ));
     };
-    index
-        .status_registry()
+    registry
         .record(report)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     Ok(StatusCode::NO_CONTENT)

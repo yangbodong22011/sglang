@@ -151,6 +151,7 @@ pub(crate) enum Action {
     Report {
         tier: i32,
         hashes: Vec<i64>,
+        parents: Vec<Option<i64>>,
         masks: Vec<Option<u32>>,
         block_sizes: Vec<Option<u32>>,
     },
@@ -171,7 +172,14 @@ impl EventActions {
     /// with an immediately-preceding store to the same tier and never across a
     /// revoke/clear, so the final per-hash state is preserved. All hashes here
     /// share the event's component mask and block size.
-    fn report(&mut self, tier: i32, hashes: Vec<i64>, mask: Option<u32>, block_size: Option<u32>) {
+    fn report(
+        &mut self,
+        tier: i32,
+        hashes: Vec<i64>,
+        parent: Option<i64>,
+        mask: Option<u32>,
+        block_size: Option<u32>,
+    ) {
         if hashes.is_empty() {
             return;
         }
@@ -179,20 +187,33 @@ impl EventActions {
         if let Some(Action::Report {
             tier: last_tier,
             hashes: last,
+            parents,
             masks,
             block_sizes,
         }) = self.actions.last_mut()
         {
             if *last_tier == tier {
+                let mut next_parent = parent;
+                for hash in &hashes {
+                    parents.push(next_parent);
+                    next_parent = Some(*hash);
+                }
                 last.extend(hashes);
                 masks.extend(std::iter::repeat_n(mask, n));
                 block_sizes.extend(std::iter::repeat_n(block_size, n));
                 return;
             }
         }
+        let mut parents = Vec::with_capacity(n);
+        let mut next_parent = parent;
+        for hash in &hashes {
+            parents.push(next_parent);
+            next_parent = Some(*hash);
+        }
         self.actions.push(Action::Report {
             tier,
             hashes,
+            parents,
             masks: vec![mask; n],
             block_sizes: vec![block_size; n],
         });
@@ -402,6 +423,7 @@ pub(crate) fn build_apply_request(
             Action::Report {
                 tier,
                 hashes,
+                parents: _,
                 masks,
                 block_sizes,
             } => actions.push(ExternalKvAction {
@@ -608,7 +630,13 @@ fn decode_event(event: &Value, actions: &mut EventActions) -> Result<(), BridgeE
                 Some(_) => Some(decode_block_size(&event[4])?),
                 None => None,
             };
-            actions.report(tier, decode_hashes(&event[1])?, mask, block_size);
+            actions.report(
+                tier,
+                decode_hashes(&event[1])?,
+                decode_optional_hash(&event[2])?,
+                mask,
+                block_size,
+            );
         }
         "BlockRemoved" => {
             if event.len() < 3 {
@@ -650,6 +678,21 @@ fn decode_hashes(value: &Value) -> Result<Vec<i64>, BridgeError> {
             ))
         })
         .collect()
+}
+
+fn decode_optional_hash(value: &Value) -> Result<Option<i64>, BridgeError> {
+    if matches!(value, Value::Nil) {
+        return Ok(None);
+    }
+    if let Some(value) = value.as_i64() {
+        return Ok(Some(value));
+    }
+    if let Some(value) = value.as_u64() {
+        return Ok(Some(value as i64));
+    }
+    Err(BridgeError::Decode(
+        "parent block hash must be an integer or nil".to_string(),
+    ))
 }
 
 /// Decodes the optional `component_types` slot of a `BlockStored` into a component
@@ -877,9 +920,24 @@ mod tests {
 
     /// Legacy (whole-block) report action expectation.
     fn rep(tier: i32, hashes: &[&str]) -> Action {
+        rep_with_parent(tier, hashes, None)
+    }
+
+    fn rep_with_parent(tier: i32, hashes: &[&str], first_parent: Option<i64>) -> Action {
+        let parsed: Vec<i64> = hashes.iter().map(|h| h.parse().unwrap()).collect();
         Action::Report {
             tier,
-            hashes: hashes.iter().map(|h| h.parse().unwrap()).collect(),
+            parents: parsed
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    index
+                        .checked_sub(1)
+                        .map(|parent| parsed[parent])
+                        .or(first_parent)
+                })
+                .collect(),
+            hashes: parsed,
             masks: vec![None; hashes.len()],
             block_sizes: vec![None; hashes.len()],
         }
@@ -1183,9 +1241,14 @@ mod tests {
 
     #[test]
     fn adjacent_same_tier_stores_coalesce() {
+        let mut expected = rep(hbm(), &["1", "2"]);
+        let Action::Report { parents, .. } = &mut expected else {
+            unreachable!()
+        };
+        *parents = vec![None, None];
         assert_eq!(
             actions_of(vec![stored(&[1], "GPU"), stored(&[2], "GPU")]),
-            vec![rep(hbm(), &["1", "2"])]
+            vec![expected]
         );
     }
 
@@ -1236,7 +1299,7 @@ mod tests {
         assert_eq!(
             decode_event_batch(&payload).unwrap().actions,
             vec![
-                rep(hbm(), &["1234567890123", "-987654321"]),
+                rep_with_parent(hbm(), &["1234567890123", "-987654321"], Some(42)),
                 rev(ssd(), &["100", "200"]),
                 Action::ClearAll,
             ]
@@ -1370,6 +1433,7 @@ mod tests {
             vec![Action::Report {
                 tier: hbm(),
                 hashes: vec![1],
+                parents: vec![None],
                 masks: vec![Some(
                     crate::service::COMPONENT_FULL | crate::service::COMPONENT_SWA
                 )],

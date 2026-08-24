@@ -110,6 +110,7 @@ async fn zmq_indexer_routes_to_publishing_worker_e2e() {
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.1,
             kv_indexer_endpoint: None,
+            valkey_radix_endpoint: None,
         },
         kv_index.tree(),
         Arc::clone(&tokenizers),
