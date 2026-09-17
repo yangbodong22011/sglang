@@ -169,6 +169,84 @@ impl PrefixIndex for PathHashIndex {
     }
 }
 
+/// Read-only gRPC serving surface for the persistent comparison deployment.
+/// The event Bridge remains the sole ordered writer and owns worker leases.
+/// Unsupported diagnostic/write RPCs fail explicitly, never use an in-memory
+/// fallback. Router requests therefore always reach the configured Valkey.
+#[tonic::async_trait]
+impl crate::KvIndexerBackend for PathHashIndex {
+    async fn apply_external_kv_batch(
+        &self,
+        _request: ApplyExternalKvBatchRequest,
+    ) -> Result<ApplyExternalKvBatchResponse, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "Path Hash writes are owned by the event Bridge",
+        ))
+    }
+
+    async fn match_external_kv(
+        &self,
+        _request: MatchExternalKvRequest,
+    ) -> Result<MatchExternalKvResponse, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "use MatchExternalKvPrefix for ordered Path Hash queries",
+        ))
+    }
+
+    async fn get_external_kv_hit_counts(
+        &self,
+        _request: GetExternalKvHitCountsRequest,
+    ) -> Result<GetExternalKvHitCountsResponse, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "Path Hash hit counters are not implemented",
+        ))
+    }
+
+    async fn match_external_kv_prefix(
+        &self,
+        mut request: MatchExternalKvPrefixRequest,
+    ) -> Result<MatchExternalKvPrefixResponse, tonic::Status> {
+        if request.max_blocks != 0 {
+            request.hashes.truncate(request.max_blocks as usize);
+        }
+        let blocks_read = request.hashes.len() as u32;
+        let outcome = self
+            .match_prefix(request.hashes)
+            .await
+            .map_err(|error| match error {
+                PrefixIndexError::Timeout => tonic::Status::deadline_exceeded(error.to_string()),
+                PrefixIndexError::Overloaded => {
+                    tonic::Status::resource_exhausted(error.to_string())
+                }
+                PrefixIndexError::QueryTooLarge => {
+                    tonic::Status::invalid_argument(error.to_string())
+                }
+                _ => tonic::Status::unavailable(error.to_string()),
+            })?;
+        Ok(match outcome {
+            PrefixOutcome::Empty => MatchExternalKvPrefixResponse {
+                blocks_read,
+                ..Default::default()
+            },
+            PrefixOutcome::Matched {
+                matches,
+                best_prefix_blocks,
+            } => MatchExternalKvPrefixResponse {
+                matches: matches
+                    .into_iter()
+                    .map(|m| ExternalKvPrefixMatch {
+                        worker_id: m.worker_id,
+                        worker_address: m.address,
+                        matched_prefix_blocks: m.matched_prefix_blocks,
+                    })
+                    .collect(),
+                best_prefix_blocks,
+                blocks_read,
+            },
+        })
+    }
+}
+
 /// A single writer owns each worker field. Retained parent paths allow children
 /// to be removed even when the parent's cache placement was already evicted.
 pub struct PathHashWriter {
@@ -411,6 +489,41 @@ mod tests {
             panic!("missing match")
         };
         assert_eq!(best_prefix_blocks, 3);
+        // The gRPC backend preserves direct-query semantics and max_blocks.
+        use crate::KvIndexerBackend;
+        let response = index
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.best_prefix_blocks, 3);
+        assert_eq!(response.blocks_read, 3);
+        assert_eq!(response.matches.len(), 2);
+        let capped = index
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(capped.best_prefix_blocks, 1);
+        assert!(capped.matches.iter().all(|m| m.matched_prefix_blocks == 1));
+        assert_eq!(capped.blocks_read, 1);
+        let empty = index
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(empty, MatchExternalKvPrefixResponse::default());
+        assert_eq!(
+            index
+                .apply_external_kv_batch(ApplyExternalKvBatchRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
         assert_eq!(
             matches
                 .iter()

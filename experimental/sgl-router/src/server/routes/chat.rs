@@ -592,6 +592,10 @@ async fn route_completion(
                 query_blocks,
                 best_prefix_blocks,
                 prefix_query_us = prefix_started.elapsed().as_micros() as u64,
+                request_id = headers
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-"),
                 "prefix_query"
             );
             Some(ExternalPrefixSignal {

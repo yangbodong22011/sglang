@@ -30,7 +30,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let prefix_query_max_inflight = prefix_query_max_inflight_from_env()?;
     let max_concurrent_streams = max_concurrent_streams_from_env()?;
 
-    let backend: Arc<dyn KvIndexerBackend> = Arc::new(InMemoryKvIndexerBackend::new());
+    let backend_name = env::var("KV_INDEXER_BACKEND").unwrap_or_else(|_| "memory".into());
+    let backend: Arc<dyn KvIndexerBackend> = match backend_name.as_str() {
+        "memory" => Arc::new(InMemoryKvIndexerBackend::new()),
+        "pathhash" => Arc::new(sgl_kv_indexer::path_hash::PathHashIndex::new(
+            sgl_kv_indexer::PrefixIndexConfig::new(env::var("VALKEY_PATHHASH_URL")?),
+        )?),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown KV_INDEXER_BACKEND {other:?}"),
+            )
+            .into())
+        }
+    };
     // The interceptor timestamps each request before its own task is queued,
     // which is what lets the query path shed work whose deadline expired.
     let service = InterceptedService::new(
@@ -43,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         %addr,
         prefix_query_max_inflight,
         max_concurrent_streams,
-        "starting single-server in-memory SGLang KV Indexer"
+        %backend_name,
+        "starting SGLang KV Indexer"
     );
     server_builder_with_max_concurrent_streams(max_concurrent_streams)
         .add_service(service)
