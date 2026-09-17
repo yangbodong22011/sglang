@@ -52,6 +52,20 @@ pub fn request_tokens_for(
     model_id: &ModelId,
     value: &serde_json::Value,
 ) -> Option<RequestTokens> {
+    // OpenAI completions accepts exact token IDs. Hash these directly so the
+    // routing key is identical to the worker cache key (no decode/re-encode).
+    if let Some(prompt) = value.get("prompt").and_then(serde_json::Value::as_array) {
+        if !prompt.is_empty() && prompt.iter().all(serde_json::Value::is_u64) {
+            let ids = prompt
+                .iter()
+                .map(|v| u32::try_from(v.as_u64()?).ok())
+                .collect::<Option<Vec<_>>>()?;
+            return Some(RequestTokens {
+                ids,
+                rendered_from_chat: false,
+            });
+        }
+    }
     if tokenizers.has_chat_formatter(&model_id.0)
         && value.get("messages").is_some_and(|m| m.is_array())
     {
@@ -68,6 +82,27 @@ pub fn request_tokens_for(
         ids,
         rendered_from_chat: false,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn completion_token_ids_do_not_require_text_tokenization() {
+    let tokenizers = TokenizerRegistry::default();
+    let model = ModelId("unloaded-model".into());
+    let tokens = request_tokens_for(
+        &tokenizers,
+        &model,
+        &serde_json::json!({"prompt":[0, 42, 151643]}),
+    )
+    .unwrap();
+    assert_eq!(tokens.ids, vec![0, 42, 151643]);
+    assert!(!tokens.rendered_from_chat);
+    assert!(request_tokens_for(
+        &tokenizers,
+        &model,
+        &serde_json::json!({"prompt":[4294967296u64]})
+    )
+    .is_none());
 }
 
 /// Tokenizes text with the model tokenizer.

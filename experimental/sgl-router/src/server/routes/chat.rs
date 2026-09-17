@@ -454,6 +454,24 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    route_completion(ctx, headers, body, "/v1/chat/completions").await
+}
+
+/// OpenAI text completions use the same admission and prefix routing path.
+pub async fn completions(
+    State(ctx): State<Arc<AppContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response<Body>, ApiError> {
+    route_completion(ctx, headers, body, "/v1/completions").await
+}
+
+async fn route_completion(
+    ctx: Arc<AppContext>,
+    headers: HeaderMap,
+    body: Bytes,
+    upstream_path: &'static str,
+) -> Result<Response<Body>, ApiError> {
     let start = std::time::Instant::now();
     let mut probe = parse_probe(&body)?;
     let streaming = probe.stream.unwrap_or(false);
@@ -558,11 +576,24 @@ pub async fn chat_completions(
                 compute_block_hashes(&tokens.ids, block_size as usize)
             };
             let query_blocks = hashes.len();
+            let prefix_started = std::time::Instant::now();
             let outcome = if hashes.is_empty() {
                 sgl_kv_indexer::PrefixOutcome::Empty
             } else {
                 resolve_prefix_query(index.match_prefix(hashes).await, &model_str)?
             };
+            let best_prefix_blocks = match &outcome {
+                sgl_kv_indexer::PrefixOutcome::Matched {
+                    best_prefix_blocks, ..
+                } => *best_prefix_blocks,
+                sgl_kv_indexer::PrefixOutcome::Empty => 0,
+            };
+            tracing::info!(
+                query_blocks,
+                best_prefix_blocks,
+                prefix_query_us = prefix_started.elapsed().as_micros() as u64,
+                "prefix_query"
+            );
             Some(ExternalPrefixSignal {
                 outcome,
                 query_blocks,
@@ -728,6 +759,10 @@ pub async fn chat_completions(
         }
     }
     let headers = request_headers;
+    tracing::info!(worker = %worker.url,
+        routing_us = start.elapsed().as_micros() as u64,
+        request_id = headers.get("x-request-id").and_then(|v|v.to_str().ok()).unwrap_or("-"),
+        "routing_decision");
 
     // Per-worker `active_requests` guard. The `ActiveLoadGuard` below
     // sits beside this one: both track in-flight load, but the
@@ -910,7 +945,7 @@ pub async fn chat_completions(
                     &prefill_url,
                     prefill_protocol,
                     &prefill_breaker,
-                    "/v1/chat/completions",
+                    upstream_path,
                     &prefill_headers,
                     prefill_body,
                 )
@@ -944,7 +979,7 @@ pub async fn chat_completions(
                 &decode_worker.url,
                 decode_worker.protocol(),
                 &decode_worker.breaker,
-                "/v1/chat/completions",
+                upstream_path,
                 &headers,
                 outgoing_body,
                 Some(stream_guards),
@@ -962,7 +997,7 @@ pub async fn chat_completions(
                 &decode_worker.url,
                 decode_worker.protocol(),
                 &decode_worker.breaker,
-                "/v1/chat/completions",
+                upstream_path,
                 &headers,
                 outgoing_body,
             );
@@ -982,7 +1017,7 @@ pub async fn chat_completions(
             &worker.url,
             worker.protocol(),
             &worker.breaker,
-            "/v1/chat/completions",
+            upstream_path,
             &headers,
             outgoing_body,
             Some(stream_guards),
@@ -1012,7 +1047,7 @@ pub async fn chat_completions(
             &worker.url,
             worker.protocol(),
             &worker.breaker,
-            "/v1/chat/completions",
+            upstream_path,
             &headers,
             outgoing_body,
         );
@@ -1083,7 +1118,7 @@ pub async fn chat_completions(
     tracing::info!(
         request_id = %request_id,
         method = "POST",
-        path = "/v1/chat/completions",
+        path = upstream_path,
         model = %metrics_model,
         worker = %metrics_worker_url,
         outcome = outcome_str,

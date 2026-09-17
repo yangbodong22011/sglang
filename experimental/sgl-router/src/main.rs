@@ -153,6 +153,16 @@ async fn main() -> Result<()> {
         .and_then(|cache| cache.kv_indexer_endpoint.as_ref())
         .map(|indexer| {
             let config = prefix_index_config(indexer);
+            if config.endpoint.starts_with("redis://") || config.endpoint.starts_with("rediss://") {
+                return sgl_kv_indexer::path_hash::PathHashIndex::new(config)
+                    .map(|index| Arc::new(index) as Arc<dyn sgl_kv_indexer::PrefixIndex>)
+                    .context("configure Valkey Path Hash client");
+            }
+            if config.endpoint.starts_with("legacy+") {
+                return sgl_kv_indexer::legacy_client::LegacyPrefixIndex::new(config)
+                    .map(|index| Arc::new(index) as Arc<dyn sgl_kv_indexer::PrefixIndex>)
+                    .context("configure PR #32662 client");
+            }
             sgl_kv_indexer::GrpcPrefixIndex::new(config)
                 .map(|index| Arc::new(index) as Arc<dyn sgl_kv_indexer::PrefixIndex>)
                 .context("configure KV Indexer client")

@@ -369,6 +369,43 @@ fn decode_seq(bytes: &[u8]) -> Result<u64, BridgeError> {
     Ok(u64::from_be_bytes(seq_bytes))
 }
 
+/// Direct Valkey writer mode. A stream gap invalidates the worker lease and
+/// stops this writer: recovering cached blocks requires a flush/replay, never
+/// silently treating a partial stream as complete. Benchmarks start cold.
+pub async fn run_path_hash_bridge(
+    config: BridgeConfig,
+    url: &str,
+) -> Result<(), crate::path_hash::Error> {
+    let mut writer =
+        crate::path_hash::PathHashWriter::connect(url, config.worker_id.clone()).await?;
+    let mut subscriber = SubSocket::new();
+    subscriber.subscribe(&config.event_topic).await?;
+    subscriber.connect(&config.event_endpoint).await?;
+    let mut last_seq = None;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+    let result: Result<(), crate::path_hash::Error> = async {
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => writer.heartbeat().await?,
+                _ = crate::shutdown_signal() => return Ok(()),
+                message = subscriber.recv() => {
+                    let frames = message?.into_vec();
+                    let (seq, payload) = parse_zmq_frames(&frames)?;
+                    if last_seq.is_some_and(|previous: u64| seq != previous.wrapping_add(1)) {
+                        return Err(format!("KV event sequence gap: {last_seq:?} -> {seq}; flush worker and restart bridge").into());
+                    }
+                    let actions = decode_event_batch(payload)?;
+                    writer.apply(build_apply_request(&config, seq, actions)).await?;
+                    last_seq = Some(seq);
+                }
+            }
+        }
+    }.await;
+    // Best effort on transport failure; the lease also expires after 5s.
+    let _ = writer.invalidate().await;
+    result
+}
+
 /// Decodes one raw batch and forwards it. A batch that cannot be decoded, or
 /// that carries no supported mutation, is skipped without an RPC.
 async fn forward_raw_batch(

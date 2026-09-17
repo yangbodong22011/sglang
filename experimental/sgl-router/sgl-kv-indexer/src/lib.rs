@@ -7,6 +7,8 @@
 
 pub mod bridge;
 pub mod client;
+pub mod legacy_client;
+pub mod path_hash;
 
 pub mod pb {
     tonic::include_proto!("kv_indexer.v1");

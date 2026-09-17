@@ -5,7 +5,7 @@ use sgl_kv_indexer::bridge::{run_bridge_until, BridgeConfig};
 use sgl_kv_indexer::shutdown_signal;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -13,6 +13,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = BridgeConfig::from_env()?;
+    if let Ok(url) = std::env::var("VALKEY_PATHHASH_URL") {
+        return sgl_kv_indexer::bridge::run_path_hash_bridge(config, &url).await;
+    }
     run_bridge_until(config, shutdown_signal()).await?;
     Ok(())
 }
