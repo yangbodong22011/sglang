@@ -364,6 +364,7 @@ unset fields inherit the CLI flags. See
 - **External KV indexer**: `--cache-prefix-provider indexer
   --kv-indexer-endpoint <url>`; see [sgl-kv-indexer](sgl-kv-indexer/README.md)
   and [external KV indexer](REFERENCE.md#external-kv-indexer).
+  [Centralized Path Hash](PATH_HASH.md) stores placement in Valkey with eight-page segments.
 - **KV-event gap replay**: add `"replay_endpoint"` to the engine's
   `--kv-events-config` so the router can re-fetch dropped KV events; see
   [gap replay](REFERENCE.md#kv-event-gap-replay).

@@ -7,7 +7,7 @@ use std::{env, io};
 
 use sgl_kv_indexer::{
     server_builder_with_max_concurrent_streams, shutdown_signal, stamp_arrival,
-    InMemoryKvIndexerBackend, KvIndexerBackend, KvIndexerService,
+    InMemoryKvIndexerBackend, KvIndexerBackend, KvIndexerService, PathHashKvIndexerBackend,
     DEFAULT_PREFIX_QUERY_MAX_INFLIGHT, MAX_CONCURRENT_STREAMS,
 };
 use tonic::service::interceptor::InterceptedService;
@@ -30,7 +30,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let prefix_query_max_inflight = prefix_query_max_inflight_from_env()?;
     let max_concurrent_streams = max_concurrent_streams_from_env()?;
 
-    let backend: Arc<dyn KvIndexerBackend> = Arc::new(InMemoryKvIndexerBackend::new());
+    let backend: Arc<dyn KvIndexerBackend> = match env::var("KV_INDEXER_VALKEY_URL") {
+        Ok(url) => {
+            let namespace =
+                env::var("KV_INDEXER_VALKEY_NAMESPACE").unwrap_or_else(|_| "default".into());
+            Arc::new(PathHashKvIndexerBackend::connect(&url, &namespace).await?)
+        }
+        Err(env::VarError::NotPresent) => Arc::new(InMemoryKvIndexerBackend::new()),
+        Err(error) => return Err(error.into()),
+    };
     // The interceptor timestamps each request before its own task is queued,
     // which is what lets the query path shed work whose deadline expired.
     let service = InterceptedService::new(
@@ -43,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         %addr,
         prefix_query_max_inflight,
         max_concurrent_streams,
-        "starting single-server in-memory SGLang KV Indexer"
+        "starting SGLang KV Indexer"
     );
     server_builder_with_max_concurrent_streams(max_concurrent_streams)
         .add_service(service)

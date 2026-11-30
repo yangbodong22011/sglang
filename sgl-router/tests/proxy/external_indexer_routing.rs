@@ -14,7 +14,8 @@ use sgl_kv_indexer::pb::{
     ApplyExternalKvBatchRequest, ExternalKvAction, ExternalKvActionType, TierType,
 };
 use sgl_kv_indexer::{
-    server_builder, GrpcPrefixIndex, InMemoryKvIndexerBackend, KvIndexerService, PrefixIndexConfig,
+    server_builder, GrpcPrefixIndex, InMemoryKvIndexerBackend, KvIndexerBackend, KvIndexerService,
+    PathHashKvIndexerBackend, PrefixIndexConfig,
 };
 use sgl_router::config::{AffinityConfig, CachePrefixProvider, PolicyKind};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
@@ -34,6 +35,21 @@ use crate::common::mock_worker::MockWorker;
 
 #[tokio::test]
 async fn external_indexer_routes_to_the_cached_worker() {
+    route_with_backend(Arc::new(InMemoryKvIndexerBackend::new())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Path Hash Valkey; set PATH_HASH_TEST_URL"]
+async fn path_hash_routes_without_local_placements() {
+    let url = std::env::var("PATH_HASH_TEST_URL").unwrap();
+    let namespace = format!("router-test-{}", std::process::id());
+    let backend = PathHashKvIndexerBackend::connect(&url, &namespace)
+        .await
+        .unwrap();
+    route_with_backend(Arc::new(backend)).await;
+}
+
+async fn route_with_backend(backend: Arc<dyn KvIndexerBackend>) {
     let cached = MockWorker::start(vec![]).await;
     let uncached = MockWorker::start(vec![]).await;
     let mut cfg = config();
@@ -64,7 +80,7 @@ async fn external_indexer_routes_to_the_cached_worker() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         server_builder()
-            .add_service(KvIndexerService::new(InMemoryKvIndexerBackend::new()).into_server())
+            .add_service(KvIndexerService::new(backend).into_server())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();

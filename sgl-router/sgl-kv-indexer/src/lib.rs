@@ -15,6 +15,7 @@ pub mod pb {
 
 mod admission;
 mod memory_backend;
+mod path_hash;
 mod service;
 mod shutdown;
 
@@ -24,6 +25,7 @@ pub use client::{
     PrefixMatch, PrefixOutcome, DEFAULT_QUERY_MAX_INFLIGHT,
 };
 pub use memory_backend::InMemoryKvIndexerBackend;
+pub use path_hash::PathHashKvIndexerBackend;
 pub use service::{
     component_bit, server_builder, server_builder_with_max_concurrent_streams, BlockComponents,
     KvIndexerBackend, KvIndexerService, WorkerPrefixInput, COMPONENT_FULL, COMPONENT_MAMBA,

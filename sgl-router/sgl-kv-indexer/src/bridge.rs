@@ -6,10 +6,9 @@
 //! Subscribes to a worker's ZMQ KV-event stream, decodes each batch, and
 //! forwards it to the indexer over gRPC.
 //!
-//! It keeps a reconnect supervisor but does not recover data: no sequence
-//! tracking, no replay of missed batches, no incarnation token, no liveness
-//! heartbeat. A sequence gap is logged and ignored, and events produced while
-//! the bridge is disconnected are lost.
+//! A reconnect or event discontinuity clears the worker's indexed placements.
+//! Subsequent stores rebuild a conservative view. Historical replay and worker
+//! liveness are managed by the deployment; run one bridge per worker identity.
 
 use std::io::Cursor;
 use std::time::Duration;
@@ -262,8 +261,7 @@ async fn supervise(config: BridgeConfig) -> Result<(), BridgeError> {
     // Supervisor loop: (re)connect to both the indexer and the ZMQ publisher,
     // run until a connection-level error, then back off and retry. Decode-level
     // problems are handled inside the session and never tear down the bridge.
-    // Reconnecting recovers the connection only: events published while
-    // disconnected are lost.
+    // Reconnecting clears stale placements. Missed stores are conservatively lost.
     let mut delay = RECONNECT_MIN_DELAY;
     let mut lora = LoraIndex::default();
     loop {
@@ -321,7 +319,10 @@ async fn run_session(
     mut subscriber: SubSocket,
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
-    // Tracked only to log a discontinuity. Nothing acts on it.
+    // A disconnected bridge may have missed evictions. Clear before publishing
+    // any new placements, including after a process restart.
+    clear_worker(config, &mut client).await?;
+    *lora = LoraIndex::default();
     let mut last_seq: Option<u64> = None;
 
     loop {
@@ -336,7 +337,10 @@ async fn run_session(
         let (seq, payload) = match parse_zmq_frames(&message.into_vec()) {
             Ok((seq, payload)) => (seq, payload.to_vec()),
             Err(error) => {
-                warn!(%error, "skipping malformed ZMQ message");
+                warn!(%error, "malformed ZMQ message; clearing indexed worker placements");
+                clear_worker(config, &mut client).await?;
+                *lora = LoraIndex::default();
+                last_seq = None;
                 continue;
             }
         };
@@ -346,8 +350,10 @@ async fn run_session(
                 warn!(
                     previous,
                     actual = seq,
-                    "SGLang KV event sequence is not contiguous; this build does not recover the gap"
+                    "SGLang KV event sequence gap; clearing indexed worker placements"
                 );
+                clear_worker(config, &mut client).await?;
+                *lora = LoraIndex::default();
             }
         }
         last_seq = Some(seq);
@@ -355,6 +361,29 @@ async fn run_session(
         forward_raw_batch(config, &mut client, seq, &payload, lora).await?;
     }
 }
+async fn clear_worker(
+    config: &BridgeConfig,
+    client: &mut KvIndexerClient<Channel>,
+) -> Result<(), BridgeError> {
+    client
+        .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+            worker_id: config.worker_id.clone(),
+            worker_address: config.worker_address.clone(),
+            cache_spec: config.cache_spec,
+            actions: (1..=3)
+                .map(|tier| ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionClearAllAtTier as i32,
+                    tier,
+                    ..Default::default()
+                })
+                .collect(),
+            seq: 0,
+        })
+        .await
+        .map_err(classify_rpc)?;
+    Ok(())
+}
+
 fn parse_zmq_frames(frames: &[bytes::Bytes]) -> Result<(u64, &[u8]), BridgeError> {
     match frames.len() {
         2 => Ok((decode_seq(&frames[0])?, frames[1].as_ref())),
@@ -372,8 +401,7 @@ fn decode_seq(bytes: &[u8]) -> Result<u64, BridgeError> {
     Ok(u64::from_be_bytes(seq_bytes))
 }
 
-/// Decodes one raw batch and forwards it. A batch that cannot be decoded, or
-/// that carries no supported mutation, is skipped without an RPC.
+/// Decodes and forwards a batch. An undecodable batch invalidates placements.
 async fn forward_raw_batch(
     config: &BridgeConfig,
     client: &mut KvIndexerClient<Channel>,
@@ -384,7 +412,9 @@ async fn forward_raw_batch(
     let actions = match decode_event_batch_with_lora(payload, true, lora) {
         Ok(actions) => actions,
         Err(error) => {
-            warn!(seq, %error, "skipping undecodable event batch");
+            warn!(seq, %error, "undecodable batch; clearing indexed worker placements");
+            clear_worker(config, client).await?;
+            *lora = LoraIndex::default();
             return Ok(());
         }
     };

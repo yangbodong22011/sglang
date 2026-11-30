@@ -1,13 +1,16 @@
-# SGL KV Indexer (in-memory build)
+# SGL KV Indexer
 
 `sgl-kv-indexer` is an experimental metadata service for SGLang KV-cache
 blocks. It records which worker and storage tier currently holds each
 content-addressed block, allowing a router to query likely cache hits without
 moving KV data itself.
 
-This build deliberately uses one process-local in-memory index. It has no
-external storage dependency, but it is soft-state: restarting the Indexer loses
-all placement metadata.
+The default backend is process-local memory. Set `KV_INDEXER_VALKEY_URL` and
+`KV_INDEXER_VALKEY_NAMESPACE` to use centralized Valkey Path Hash with eight-page
+segments. See [Path Hash deployment and lifecycle](../PATH_HASH.md).
+
+The in-memory backend is soft state and loses its placements on restart.
+The architecture and storage descriptions below refer to that default backend.
 
 ## Architecture
 
@@ -44,7 +47,8 @@ liveness TTL, or restart recovery:
 - A worker death is not detected; its last placements remain until revoked or
   until the Indexer restarts.
 - Events published while a bridge is disconnected are not replayed.
-- A publisher sequence gap is logged and otherwise ignored.
+- Connecting a bridge, a publisher sequence gap, or an undecodable message
+  clears that worker's indexed placements. Later stores repopulate them.
 - Redelivered or reordered batches are applied again in arrival order.
 
 Individual report, revoke, and clear mutations are idempotent. A future
